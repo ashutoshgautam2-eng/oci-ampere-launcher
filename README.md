@@ -1,6 +1,6 @@
 # Oracle Always Free Ampere Auto-Launch (GitHub Actions)
 
-Runs automatically via GitHub Actions every 5 minutes to launch an Oracle Always Free Ampere instance (`VM.Standard.A1.Flex`, 4 OCPU, 24 GB RAM) and **automatically disables the workflow as soon as the instance is created** (or if an active one already exists).
+Runs automatically via GitHub Actions on off-peak minutes (`3,13,23,33,43,53 * * * *`, 5 attempts × 60s per run) to launch an Oracle Always Free Ampere instance (`VM.Standard.A1.Flex`, 4 OCPU, 24 GB RAM) and **automatically disables the workflow as soon as the instance is created** (or if an active one already exists).
 
 ## Safety
 - **No secrets or OCIDs are stored in this repository.** Everything is injected from GitHub Encrypted Secrets.

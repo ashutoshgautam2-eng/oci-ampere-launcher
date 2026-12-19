@@ -180,28 +180,23 @@ def main() -> int:
         ocpus = float(os.environ.get("OCI_OCPUS", "4"))
         memory_gb = float(os.environ.get("OCI_MEMORY_GB", "24"))
         boot_gb = int(os.environ.get("OCI_BOOT_VOLUME_GB", "50"))
+        max_attempts = max(1, int(os.environ.get("MAX_ATTEMPTS", "1")))
+        retry_interval = max(15, int(os.environ.get("RETRY_INTERVAL_SECONDS", "60")))
         dry_check_only = os.environ.get("DRY_CHECK_ONLY", "").lower() in {"1", "true", "yes"}
 
         oci.config.validate_config(config)
         compute = oci.core.ComputeClient(config, retry_strategy=oci.retry.NoneRetryStrategy())
         network = oci.core.VirtualNetworkClient(config, retry_strategy=oci.retry.NoneRetryStrategy())
 
-        # Layer 1: Pre-flight check so we never duplicate an already-created instance
-        existing = find_existing_ampere(compute, compartment_id, display_name, ocpus)
-        if existing is not None:
-            pub_ip = get_public_ip(compute, network, compartment_id, existing.id)
-            report_ready("Ampere instance already exists in tenancy.", existing, pub_ip)
-            return 0
-
         if dry_check_only:
+            existing = find_existing_ampere(compute, compartment_id, display_name, ocpus)
+            if existing is not None:
+                pub_ip = get_public_ip(compute, network, compartment_id, existing.id)
+                report_ready("Ampere instance already exists in tenancy.", existing, pub_ip)
+                return 0
             log("INFO", "DRY_CHECK_ONLY=true — no existing Ampere instance found; credentials valid.")
             set_github_output("instance_ready", "false")
             return 0
-
-        log(
-            "INFO",
-            f"Attempting launch: {display_name} ({int(ocpus)} OCPU, {int(memory_gb)} GB RAM, Boot {boot_gb}GB) in {ad}",
-        )
 
         details = oci.core.models.LaunchInstanceDetails(
             availability_domain=ad,
@@ -223,39 +218,63 @@ def main() -> int:
             metadata={"ssh_authorized_keys": ssh_pubkey},
         )
 
-        resp = compute.launch_instance(details)
-        inst = resp.data
-        pub_ip = get_public_ip(compute, network, compartment_id, inst.id, wait_seconds=20)
-        report_ready("Instance launch request succeeded!", inst, pub_ip)
-        return 0
+        summary_lines = [
+            f"### Retry Run Summary ({display_name})",
+            f"- Planned attempts: `{max_attempts}` (interval `{retry_interval}s`)",
+        ]
 
-    except oci.exceptions.ServiceError as exc:
-        status = exc.status
-        code = str(exc.code or "")
-        message = str(exc.message or "")
-        combined = f"{code}: {message}"
+        for attempt in range(1, max_attempts + 1):
+            # Layer 1: Pre-flight check before every attempt to prevent duplicates
+            existing = find_existing_ampere(compute, compartment_id, display_name, ocpus)
+            if existing is not None:
+                pub_ip = get_public_ip(compute, network, compartment_id, existing.id)
+                report_ready("Ampere instance already exists in tenancy.", existing, pub_ip)
+                return 0
+
+            log(
+                "INFO",
+                f"Attempt {attempt}/{max_attempts}: launching {display_name} ({int(ocpus)} OCPU, {int(memory_gb)} GB RAM, Boot {boot_gb}GB) in {ad}",
+            )
+
+            try:
+                resp = compute.launch_instance(details)
+                inst = resp.data
+                pub_ip = get_public_ip(compute, network, compartment_id, inst.id, wait_seconds=20)
+                report_ready(f"Instance launch request succeeded on attempt {attempt}/{max_attempts}!", inst, pub_ip)
+                return 0
+
+            except oci.exceptions.ServiceError as exc:
+                status = exc.status
+                code = str(exc.code or "")
+                message = str(exc.message or "")
+                combined = f"{code}: {message}"
+
+                if status == 429 or "TooManyRequests" in code or "rate limit" in message.lower():
+                    log("WARN", f"Attempt {attempt}/{max_attempts}: rate limited (HTTP {status} {combined}). Stopping this run safely until next schedule.")
+                    summary_lines.append(f"- Attempt `{attempt}` `[{now_utc()}]`: Rate limited (`429 TooManyRequests`) — stopping run safely.")
+                    break
+
+                if "Out of host capacity" in message or "OutOfHostCapacity" in code:
+                    log("INFO", f"Attempt {attempt}/{max_attempts}: Out of host capacity.")
+                    summary_lines.append(f"- Attempt `{attempt}` `[{now_utc()}]`: Out of host capacity.")
+                elif status in {500, 502, 503, 504} and "InternalError" in code:
+                    log("WARN", f"Attempt {attempt}/{max_attempts}: Transient OCI error (HTTP {status} {combined}).")
+                    summary_lines.append(f"- Attempt `{attempt}` `[{now_utc()}]`: Transient error (`{status} {code}`).")
+                else:
+                    # Non-retryable error (auth, quota limit, invalid parameter, missing resource)
+                    set_github_output("instance_ready", "false")
+                    log("ERROR", f"Non-retryable OCI error (HTTP {status} {combined}).")
+                    append_summary(f"### Non-retryable OCI Error\n- HTTP `{status}` `{code}`: {message}")
+                    return 1
+
+            if attempt < max_attempts:
+                sleep_for = retry_interval + (int(time.time()) % 7)
+                log("INFO", f"Waiting {sleep_for}s before next attempt...")
+                time.sleep(sleep_for)
 
         set_github_output("instance_ready", "false")
-
-        if status == 429 or "TooManyRequests" in code or "rate limit" in message.lower():
-            log("WARN", f"Rate limited (HTTP {status} {combined}). Will wait for next scheduled run.")
-            append_summary(f"- `[{now_utc()}]` Rate limited (`429 TooManyRequests`) — safely skipped.")
-            return 0
-
-        if "Out of host capacity" in message or "OutOfHostCapacity" in code:
-            log("INFO", f"Out of host capacity ({combined}). Will retry on next scheduled run.")
-            append_summary(f"- `[{now_utc()}]` Out of host capacity — will retry automatically.")
-            return 0
-
-        if status in {500, 502, 503, 504} and "InternalError" in code:
-            log("WARN", f"Transient OCI error (HTTP {status} {combined}). Will retry on next scheduled run.")
-            append_summary(f"- `[{now_utc()}]` Transient OCI error (`{status} {code}`) — will retry.")
-            return 0
-
-        # Non-retryable error (auth, quota limit, invalid parameter, missing resource)
-        log("ERROR", f"Non-retryable OCI error (HTTP {status} {combined}).")
-        append_summary(f"### Non-retryable OCI Error\n- HTTP `{status}` `{code}`: {message}")
-        return 1
+        append_summary("\n".join(summary_lines))
+        return 0
 
     except Exception as exc:
         set_github_output("instance_ready", "false")
