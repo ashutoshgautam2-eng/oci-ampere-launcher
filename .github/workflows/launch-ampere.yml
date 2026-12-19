@@ -1,11 +1,10 @@
 name: Launch Oracle Always Free Ampere
 
 on:
-  schedule:
-    # Off-peak minutes every 10 minutes (avoids GitHub's congested :00/:05/:10 slots).
-    # Each run retries up to 5 times (60s apart) and auto-disables once created!
-    - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch:
+  # Triggered every 5 minutes via external cron (e.g. cron-job.org) calling the
+  # workflow_dispatch REST API. Automatically disables itself once the instance
+  # is created (or if an active one already exists).
 
 permissions:
   actions: write
@@ -18,7 +17,7 @@ concurrency:
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -50,8 +49,8 @@ jobs:
           OCI_OCPUS: '4'
           OCI_MEMORY_GB: '24'
           OCI_BOOT_VOLUME_GB: '50'
-          MAX_ATTEMPTS: '5'
-          RETRY_INTERVAL_SECONDS: '60'
+          MAX_ATTEMPTS: '1'
+          RETRY_INTERVAL_SECONDS: '180'
         run: python scripts/launch_ampere.py
 
       - name: Auto-disable workflow once instance is ready
