@@ -1,0 +1,18 @@
+# Local-only scripts containing OCIDs (keep out of git, especially for public repos)
+retry-ampere.ps1
+retry.sh
+setup-github-secrets.ps1
+
+# Never commit secrets, keys, local venv, or logs
+.venv/
+__pycache__/
+*.pyc
+*.pem
+*.key
+*.pub
+*_key
+.oci/
+*.log
+created-instance.json
+shape-config.json
+.env
